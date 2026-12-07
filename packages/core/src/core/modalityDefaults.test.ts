@@ -150,6 +150,9 @@ describe('defaultModalities', () => {
       // [Regression] issue-10194 — qwen3.8-flash/plus were classified as text-only
       ['qwen3.8-flash', IMAGE_VIDEO],
       ['qwen3.8-plus', IMAGE_VIDEO],
+      ['qwen3.8-27b', ONLY_IMAGE_VIDEO],
+      ['Qwen3.8-27B repository id', ONLY_IMAGE_VIDEO, 'Qwen/Qwen3.8-27B'],
+      ['Qwen3.8-27B FP8 checkpoint', ONLY_IMAGE_VIDEO, 'Qwen/Qwen3.8-27B-FP8'],
       ['qwen3.6-35b variants', ONLY_IMAGE_VIDEO, 'qwen3.6-35b-a3b-nvfp4'],
       // PDF stays endpoint-gated by the lookupModelCatalog correction.
       ['qwen3.8-max', IMAGE_VIDEO],
@@ -165,6 +168,7 @@ describe('defaultModalities', () => {
     casesFor('returns text-only for', [
       ['qwen3-coder-plus', TEXT_ONLY],
       ['qwen3.7-max', TEXT_ONLY],
+      ['qwen3.8-27bfoo', TEXT_ONLY],
       ['qwen-turbo', TEXT_ONLY],
     ]);
 

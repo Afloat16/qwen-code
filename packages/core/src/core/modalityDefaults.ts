@@ -57,6 +57,9 @@ const MODALITY_PATTERNS: Array<[RegExp, InputModalities]> = [
   [/^qwen3\.8-plus/, { image: true, video: true }],
   [/^qwen3\.8-max$/, { image: true, video: true }],
   [/^qwen3\.8-max/, { image: true }],
+  // The open-weight 27B checkpoint and its quantized builds are native
+  // vision-language models: https://huggingface.co/Qwen/Qwen3.8-27B
+  [/^qwen3\.8-27b(?:-|$)/, { image: true, video: true }],
   // qwen4-max is native multimodal (text/image/video input). Named ahead of
   // the text-only /^qwen/ fallback so a served id without catalog metadata
   // still accepts media.
