@@ -139,6 +139,157 @@ describe('session-scanner helper resolution', () => {
     ).toBeUndefined();
   });
 
+  it.each([
+    { name: 'timeout', fields: { killed: true, signal: 'SIGTERM' } },
+    { name: 'ENOBUFS', fields: { code: 'ENOBUFS' } },
+    {
+      name: 'stdout maxBuffer',
+      fields: { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' },
+    },
+  ])(
+    'temporarily skips catalog scans after repeated $name failures and retries after cooldown',
+    async ({ fields }) => {
+      const binaryPath = process.execPath;
+      const failure = Object.assign(new Error('resource failure'), fields);
+      let error: Error | null = failure;
+      let now = 1_000;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const exec = vi.fn(
+        (
+          _file: string,
+          _args: readonly string[],
+          _opts: unknown,
+          cb: (error: Error | null, stdout: string) => void,
+        ) => {
+          cb(
+            error,
+            JSON.stringify({ version: 1, truncated: false, entries: [] }),
+          );
+          return undefined as never;
+        },
+      );
+      setSessionScannerExecFileForTesting(
+        exec as unknown as SessionScannerExecFile,
+      );
+      try {
+        for (let i = 0; i < 2; i++) {
+          expect(
+            await scanCatalogWithRust(tmpdir(), { binaryPath }),
+          ).toBeUndefined();
+        }
+        expect(
+          await scanProjectIdsWithRust(tmpdir(), { binaryPath }),
+        ).toBeUndefined();
+        expect(exec).toHaveBeenCalledTimes(2);
+        // A catalog resource failure must not blacklist the binary used by
+        // transcript pruning and prefix verification.
+        expect(resolveSessionScanner(binaryPath)).toBe(
+          fs.realpathSync(binaryPath),
+        );
+        const controller = new AbortController();
+        const reason = new Error('cancelled during cooldown');
+        controller.abort(reason);
+        await expect(
+          scanCatalogWithRust(tmpdir(), {
+            binaryPath,
+            signal: controller.signal,
+          }),
+        ).rejects.toBe(reason);
+        now += 29_999;
+        expect(
+          await scanCatalogWithRust(tmpdir(), { binaryPath }),
+        ).toBeUndefined();
+        expect(exec).toHaveBeenCalledTimes(2);
+
+        now += 1;
+        await scanCatalogWithRust(tmpdir(), { binaryPath });
+        await scanCatalogWithRust(tmpdir(), { binaryPath });
+        expect(exec).toHaveBeenCalledTimes(3);
+        now += 30_000;
+        error = null;
+        expect(await scanCatalogWithRust(tmpdir(), { binaryPath })).toEqual({
+          truncated: false,
+          entries: [],
+        });
+        expect(exec).toHaveBeenCalledTimes(4);
+
+        // Successful recovery clears the consecutive-failure count: one
+        // later failure must not immediately reopen the cooldown.
+        error = failure;
+        await scanCatalogWithRust(tmpdir(), { binaryPath });
+        error = null;
+        expect(await scanProjectIdsWithRust(tmpdir(), { binaryPath })).toEqual(
+          [],
+        );
+        expect(exec).toHaveBeenCalledTimes(6);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each([1, 'EINVAL'])(
+    'does not cool down ordinary scanner failure %s',
+    async (code) => {
+      const exec = vi.fn(
+        (
+          _file: string,
+          _args: readonly string[],
+          _opts: unknown,
+          cb: (error: Error | null, stdout: string) => void,
+        ) => {
+          cb(Object.assign(new Error('ordinary failure'), { code }), '');
+          return undefined as never;
+        },
+      );
+      setSessionScannerExecFileForTesting(
+        exec as unknown as SessionScannerExecFile,
+      );
+      for (let i = 0; i < 3; i++) {
+        expect(
+          await scanCatalogWithRust(tmpdir(), { binaryPath: process.execPath }),
+        ).toBeUndefined();
+      }
+      expect(exec).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('does not count caller cancellation as a scanner resource failure', async () => {
+    let controller = new AbortController();
+    const reason = new Error('caller cancelled');
+    const exec = vi.fn(
+      (
+        _file: string,
+        _args: readonly string[],
+        _opts: unknown,
+        cb: (error: Error | null, stdout: string) => void,
+      ) => {
+        controller.abort(reason);
+        cb(
+          Object.assign(new Error('killed'), {
+            killed: true,
+            signal: 'SIGTERM',
+          }),
+          '',
+        );
+        return undefined as never;
+      },
+    );
+    setSessionScannerExecFileForTesting(
+      exec as unknown as SessionScannerExecFile,
+    );
+    for (let i = 0; i < 3; i++) {
+      controller = new AbortController();
+      await expect(
+        scanCatalogWithRust(tmpdir(), {
+          binaryPath: process.execPath,
+          signal: controller.signal,
+        }),
+      ).rejects.toBe(reason);
+    }
+    expect(exec).toHaveBeenCalledTimes(3);
+  });
+
   it('pins Linux x86_64, aarch64, and riscv64 O_NOFOLLOW literals in session-scan source', () => {
     const rsPath = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),

@@ -33,6 +33,10 @@ export const MAX_CATALOG_HEAD_BYTES = 1024 * 1024;
 const MAX_SCAN_STDOUT_BYTES = 64 * 1024 * 1024;
 const MAX_PRUNE_STDERR_BYTES = 8 * 1024;
 const SCAN_TIMEOUT_MS = 30_000;
+// Allow one immediate retry before temporarily using the JS catalog fallback
+// for repeated resource failures.
+const SCAN_RESOURCE_FAILURE_LIMIT = 2;
+const SCAN_RESOURCE_COOLDOWN_MS = 30_000;
 const PRUNE_IDLE_TIMEOUT_MS = 30_000;
 const PRUNE_MS_PER_MIB = 2_000;
 const PRUNE_MAX_TIMEOUT_MS = 15 * 60_000;
@@ -49,6 +53,12 @@ const SUPPORTED_TARGETS: Record<string, string> = {
 };
 
 const failedBinaryPaths = new Set<string>();
+// Catalog resource failures should temporarily use the JS fallback, without
+// disabling the same helper's transcript pruning or prefix verification.
+const scanResourceFailures = new Map<
+  string,
+  { failures: number; retryAt: number }
+>();
 
 export type SessionScannerExecFile = typeof execFile;
 let execFileImpl: SessionScannerExecFile = execFile;
@@ -129,6 +139,7 @@ export interface RustProjectIdScanOptions {
 
 export function resetSessionScannerCacheForTesting(): void {
   failedBinaryPaths.clear();
+  scanResourceFailures.clear();
   execFileImpl = execFile;
   spawnImpl = spawn;
 }
@@ -248,6 +259,9 @@ function runSessionScanner(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   signal?.throwIfAborted();
+  if ((scanResourceFailures.get(binary)?.retryAt ?? 0) > Date.now()) {
+    return Promise.resolve(undefined);
+  }
   return new Promise((resolve, reject) => {
     execFileImpl(
       binary,
@@ -277,10 +291,31 @@ function runSessionScanner(
             code === 127
           ) {
             failedBinaryPaths.add(binary);
+            scanResourceFailures.delete(binary);
+          } else if (
+            error.killed ||
+            error.signal ||
+            code === 'ENOBUFS' ||
+            code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+          ) {
+            const failures = Math.min(
+              SCAN_RESOURCE_FAILURE_LIMIT,
+              (scanResourceFailures.get(binary)?.failures ?? 0) + 1,
+            );
+            scanResourceFailures.set(binary, {
+              failures,
+              retryAt:
+                failures >= SCAN_RESOURCE_FAILURE_LIMIT
+                  ? Date.now() + SCAN_RESOURCE_COOLDOWN_MS
+                  : 0,
+            });
+          } else {
+            scanResourceFailures.delete(binary);
           }
           resolve(undefined);
           return;
         }
+        scanResourceFailures.delete(binary);
         resolve(stdout);
       },
     );
