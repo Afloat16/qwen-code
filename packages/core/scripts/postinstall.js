@@ -6,7 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -69,7 +69,7 @@ function setupRipgrepBinaries() {
       // On macOS, remove quarantine attribute
       if (platform === 'darwin') {
         try {
-          execSync(`xattr -d com.apple.quarantine "${rgBinary}"`, {
+          execFileSync('xattr', ['-d', 'com.apple.quarantine', rgBinary], {
             stdio: 'pipe',
           });
           console.log(`✓ Removed quarantine attribute from ${rgBinary}`);
@@ -140,7 +140,7 @@ export function setupSessionScanBinary({
     console.log(`✓ Set executable permissions on ${binary}`);
     if (platform === 'darwin') {
       try {
-        execSync(`xattr -d com.apple.quarantine "${binary}"`, {
+        execFileSync('xattr', ['-d', 'com.apple.quarantine', binary], {
           stdio: 'pipe',
         });
       } catch {
