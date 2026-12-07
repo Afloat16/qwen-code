@@ -200,7 +200,10 @@ import {
   type SessionScannerExecFile,
   type SessionScannerSpawn,
 } from './session-scanner.js';
-import { setRustTranscriptHashOutcomeForTest } from './session-transcript-prefix-hash.js';
+import {
+  setRustTranscriptHashOutcomeForTest,
+  Sha256Incremental,
+} from './session-transcript-prefix-hash.js';
 import {
   SESSION_ARTIFACT_PERSISTENCE_VERSION,
   stableSessionArtifactId,
@@ -10779,6 +10782,128 @@ describe('Rust transcript index dual-track parity and fallback', () => {
       // No duplicate records or partial state from the aborted Rust attempt!
       expect(page.records.map((r) => r.uuid)).toEqual(['u-1', 'a-1']);
       expect(restore?.runtime.sourceReadComplete).toBe(true);
+    },
+  );
+
+  it.runIf(hasScanner).each([
+    { exitCode: 0, rewriteBase: false },
+    { exitCode: 1, rewriteBase: false },
+    { exitCode: 1, rewriteBase: true },
+  ])(
+    'uses native hashing for a large incremental fallback after Rust exits with code $exitCode (rewrite cached prefix: $rewriteBase)',
+    async ({ exitCode, rewriteBase }) => {
+      const sid = 'dddddddd-2222-4333-8444-555555555555';
+      const reader = new SessionTranscriptReader(
+        workspaceCwd,
+        undefined,
+        runtimeBaseDir,
+      );
+      const filePath = reader.getSessionFilePath(sid);
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      const threshold = 16 * 1024;
+      vi.stubEnv('QWEN_DISABLE_RUST_TRANSCRIPT_INDEX', '');
+      vi.stubEnv('QWEN_TRANSCRIPT_INDEX_MIN_BYTES', String(threshold));
+      const record = (number: number, padding = 0) =>
+        `${JSON.stringify({
+          uuid: `fallback-${number}`,
+          parentUuid: number === 1 ? null : `fallback-${number - 1}`,
+          sessionId: sid,
+          timestamp: `2026-12-06T01:0${number}:00.000Z`,
+          type: 'user',
+          provenance: 'real_user',
+          cwd: workspaceCwd,
+          toolCallResult: { big: 'B'.repeat(padding) },
+          message: { role: 'user', parts: [{ text: `turn ${number}` }] },
+        })}\n`;
+      const base = record(1, 24 * 1024);
+      const delta = record(2, 24 * 1024);
+      await fs.writeFile(filePath, base, 'utf8');
+      await reader.readTurnIndexPage(sid);
+
+      const updateSpy = vi.spyOn(Sha256Incremental.prototype, 'update');
+      const buildModes: string[] = [];
+      setSessionTranscriptIndexBuildModeHookForTest((event) => {
+        buildModes.push(event.mode);
+      });
+      // Both an unsuccessful exit and a successful exit missing the #hash
+      // trailer must abandon the partial Rust result and hash the JS scan.
+      setSessionScannerSpawnForTesting((() => {
+        const proc = new EventEmitter() as EventEmitter & {
+          stdout: PassThrough;
+          stderr: PassThrough;
+          kill: () => boolean;
+        };
+        proc.stdout = new PassThrough();
+        proc.stderr = new PassThrough();
+        proc.kill = () => true;
+        queueMicrotask(() => {
+          proc.stdout.write(
+            `${JSON.stringify({ version: 1, bytesRead: Buffer.byteLength(delta), endsWithNewline: true })}\n`,
+          );
+          proc.stdout.write(
+            `${Buffer.byteLength(base)}\t${Buffer.byteLength(delta) - 1}\t${delta}`,
+          );
+          if (rewriteBase) {
+            // Preserve the snapshot's stat signature so only re-verifying
+            // the cached digest can catch this same-length prefix rewrite.
+            const stats = fsSync.statSync(filePath);
+            fsSync.writeFileSync(
+              filePath,
+              base.replace('turn 1', 'turn X') + delta,
+            );
+            fsSync.utimesSync(filePath, stats.atime, stats.mtime);
+          }
+          proc.stdout.end();
+          proc.stderr.end();
+          proc.emit('close', exitCode, null);
+        });
+        return proc;
+      }) as unknown as SessionScannerSpawn);
+
+      try {
+        await fs.appendFile(filePath, delta, 'utf8');
+        if (rewriteBase) {
+          const fixedTime = new Date('2026-12-06T02:00:00.000Z');
+          await fs.utimes(filePath, fixedTime, fixedTime);
+          await expect(reader.readTurnIndexPage(sid)).rejects.toBeInstanceOf(
+            SessionTranscriptSnapshotUnavailableError,
+          );
+          expect(buildModes).toEqual([]);
+          return;
+        }
+        const turns = await reader.readTurnIndexPage(sid);
+        expect(turns.turns.map((turn) => turn.turnId)).toEqual([
+          'fallback-1',
+          'fallback-2',
+        ]);
+        await reader.getLastUserPromptAt(sid, 'active', {
+          allowSidecarWrite: true,
+        });
+        const sidecar = JSON.parse(
+          await fs.readFile(
+            path.join(path.dirname(filePath), `${sid}.prompt-time.json`),
+            'utf8',
+          ),
+        );
+        expect(sidecar.prefixSha256).toBe(
+          createHash('sha256').update(base).update(delta).digest('hex'),
+        );
+
+        // The native fallback's digest remains reusable: a later append can
+        // upgrade it to a Rust midstate without a full transcript rebuild.
+        setSessionScannerSpawnForTesting(undefined);
+        await fs.appendFile(filePath, record(3), 'utf8');
+        const next = await reader.readTurnIndexPage(sid);
+        expect(next.totalTurns).toBe(3);
+        expect(buildModes).toEqual(['incremental', 'incremental']);
+        // Padding/finalization and the small append may use JS; the large
+        // delta must never enter either pure-JS SHA-256 accumulator.
+        expect(
+          updateSpy.mock.calls.some(([chunk]) => chunk.length >= threshold),
+        ).toBe(false);
+      } finally {
+        updateSpy.mockRestore();
+      }
     },
   );
 

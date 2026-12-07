@@ -3409,6 +3409,28 @@ async function buildIndex(params: {
     }
 
     if (!finalizedHash) {
+      if (
+        usedBase &&
+        verifiedBase?.kind === 'midstate' &&
+        snapshotSize - scanStartOffset >= getRustTranscriptIndexMinBytes()
+      ) {
+        // Rust could verify the base but fail while scanning the append.
+        // Bound pure-JS midstate/chunk hashing to small deltas: reconstruct
+        // a native hash from the verified prefix before scanning a large
+        // fallback. A later append can upgrade this legacy state again.
+        const verifyScheduler = new CooperativeReadScheduler();
+        const nativeHash = await verifyPrefixSha256(
+          filePath,
+          scanStartOffset,
+          usedBase.state.prefixSha256,
+          signal,
+          (bytes, s) => verifyScheduler.afterUnit(bytes, s),
+        );
+        if (!nativeHash) {
+          throw new SessionTranscriptSnapshotUnavailableError(sessionId);
+        }
+        verifiedBase = { kind: 'legacy', hash: nativeHash };
+      }
       const deltaHasher = new TranscriptDeltaHasher(verifiedBase);
       try {
         await forEachLineInSnapshot(
