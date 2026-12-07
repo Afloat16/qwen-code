@@ -37,3 +37,7 @@ Download and install the extension from the [Visual Studio Code Extension Market
 - Check your internet connection
 - Start a new conversation to see if the issue persists
 - [File an issue on GitHub](https://github.com/qwenlm/qwen-code/issues) if the problem continues
+
+### Linux projects with a Node version manager
+
+If your version manager selects Node per project, configure Node 22 or newer for each workspace. The companion checks the runtime in the selected workspace directory and caches the result separately for each workspace. Reload the VS Code window after changing a workspace's Node version pin to refresh its cached runtime selection.

@@ -5,6 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as path from 'node:path';
 
 const execFileSyncMock = vi.hoisted(() => vi.fn());
 const realpathSyncMock = vi.hoisted(() => vi.fn());
@@ -173,7 +174,7 @@ describe('getCliNodeExecutable', () => {
     expect(getCliNodeExecutable()).toBe('/usr/bin/node');
   });
 
-  it('probes at most once per extension host', () => {
+  it('probes at most once per working directory in an extension host', () => {
     stubHost({ platform: 'linux', electron: '33.2.0' });
     vi.stubEnv('PATH', '/new/bin');
     stubFileSystem({
@@ -185,6 +186,25 @@ describe('getCliNodeExecutable', () => {
     expect(getCliNodeExecutable()).toBe('/new/bin/node');
     expect(getCliNodeExecutable()).toBe('/new/bin/node');
     expect(execFileSyncMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reuse one workspace's shim approval in another workspace", () => {
+    stubHost({ platform: 'linux', electron: '33.2.0' });
+    vi.stubEnv('PATH', '/shim/bin:/safe/bin');
+    const currentWorkspace = path.resolve('current-workspace');
+    const oldWorkspace = path.resolve('old-workspace');
+    execFileSyncMock.mockImplementation(
+      (file: string, _args: string[], options: { cwd: string }) =>
+        file === '/shim/bin/node' && options.cwd === oldWorkspace
+          ? 'v18.20.0\n'
+          : 'v24.15.0\n',
+    );
+
+    expect(getCliNodeExecutable(currentWorkspace)).toBe('/shim/bin/node');
+    expect(getCliNodeExecutable(oldWorkspace)).toBe('/safe/bin/node');
+    expect(getCliNodeExecutable(currentWorkspace)).toBe('/shim/bin/node');
+    expect(getCliNodeExecutable(oldWorkspace)).toBe('/safe/bin/node');
+    expect(execFileSyncMock).toHaveBeenCalledTimes(3);
   });
 
   it('never resolves a relative PATH entry to a relative executable', () => {
@@ -217,6 +237,7 @@ describe('getCliNodeExecutable', () => {
     execFileSyncMock.mockReturnValue('v24.15.0');
 
     expect(getCliNodeExecutable()).toBe('/real/bin/node');
+    expect(execFileSyncMock.mock.calls[0]?.[0]).toBe('/real/bin/node');
   });
 
   it('probes with a hard kill so a SIGTERM-ignoring wrapper cannot hang the host', () => {

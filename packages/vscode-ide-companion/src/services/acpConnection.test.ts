@@ -120,14 +120,17 @@ describe('AcpConnection process spawning', () => {
     getCliNodeExecutableMock.mockReturnValueOnce('/usr/bin/node');
     spawnMock.mockReturnValue(createMockChild());
     const conn = new AcpConnection() as unknown as {
-      connect: (cliEntryPath: string) => Promise<void>;
+      connect: (cliEntryPath: string, workingDir: string) => Promise<void>;
       setupChildProcessHandlers: () => Promise<void>;
     };
     conn.setupChildProcessHandlers = vi.fn().mockResolvedValue(undefined);
 
-    await conn.connect(process.execPath);
+    await conn.connect(process.execPath, '/workspace/selected');
 
     expect(spawnMock.mock.calls.at(-1)?.[0]).toBe('/usr/bin/node');
+    expect(getCliNodeExecutableMock).toHaveBeenLastCalledWith(
+      '/workspace/selected',
+    );
   });
 
   it('creates a POSIX process group for shutdown escalation', async () => {

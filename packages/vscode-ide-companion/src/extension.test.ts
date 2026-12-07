@@ -240,6 +240,11 @@ describe('activate', () => {
     expect(command).toBeDefined();
     await command!();
 
+    if (process.platform !== 'win32') {
+      expect(getCliNodeExecutableMock).toHaveBeenLastCalledWith(
+        '/workspace/second',
+      );
+    }
     expect(vscode.window.createTerminal).toHaveBeenCalledWith(
       expect.objectContaining({
         cwd: '/workspace/second',

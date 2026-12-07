@@ -15,7 +15,8 @@ const PROBE_TIMEOUT_MS = 3_000;
 /** Extra places to look when a GUI launch gives the extension a minimal PATH. */
 const FALLBACK_NODE_PATHS = ['/usr/local/bin/node', '/usr/bin/node'];
 
-let cachedNodeExecutable: string | undefined;
+// Version-manager shims can select a different Node for each workspace.
+const cachedNodeExecutables = new Map<string, string>();
 
 /**
  * Returns the Node executable the bundled CLI should run under.
@@ -26,22 +27,25 @@ let cachedNodeExecutable: string | undefined;
  * a system Node that satisfies the CLI's engine requirement is preferred, and
  * the host binary is used only when no suitable Node exists.
  */
-export function getCliNodeExecutable(): string {
+export function getCliNodeExecutable(workingDir = process.cwd()): string {
+  const cwd = path.resolve(workingDir);
+  const cachedNodeExecutable = cachedNodeExecutables.get(cwd);
   // A Node uninstalled mid-session (an nvm switch) would otherwise be spawned
   // until the window reloads; drop a stale cache entry without re-probing.
-  if (cachedNodeExecutable !== undefined && !toRealPath(cachedNodeExecutable)) {
-    cachedNodeExecutable = undefined;
+  if (cachedNodeExecutable !== undefined && toRealPath(cachedNodeExecutable)) {
+    return cachedNodeExecutable;
   }
-  cachedNodeExecutable ??= resolveCliNodeExecutable();
-  return cachedNodeExecutable;
+  const executable = resolveCliNodeExecutable(cwd);
+  cachedNodeExecutables.set(cwd, executable);
+  return executable;
 }
 
 /** Test-only: forget the resolved runtime so the next call resolves again. */
 export function resetCliNodeExecutableForTesting(): void {
-  cachedNodeExecutable = undefined;
+  cachedNodeExecutables.clear();
 }
 
-function resolveCliNodeExecutable(): string {
+function resolveCliNodeExecutable(cwd: string): string {
   if (process.platform !== 'linux' || !process.versions['electron']) {
     return process.execPath;
   }
@@ -54,7 +58,7 @@ function resolveCliNodeExecutable(): string {
     if (!realPath || realPath === hostExecutable) {
       continue;
     }
-    const version = probeNodeVersion(candidate);
+    const version = probeNodeVersion(realPath, cwd);
     if (version && Number.parseInt(version, 10) >= MIN_NODE_MAJOR) {
       // Return the absolute path that was validated, not the raw candidate:
       // a relative PATH entry would otherwise reach the spawn sites and be
@@ -83,9 +87,10 @@ function nodeCandidates(): string[] {
   return [...new Set([...fromPath, ...FALLBACK_NODE_PATHS])];
 }
 
-function probeNodeVersion(executable: string): string | undefined {
+function probeNodeVersion(executable: string, cwd: string): string | undefined {
   try {
     const stdout = execFileSync(executable, ['--version'], {
+      cwd,
       timeout: PROBE_TIMEOUT_MS,
       // SIGTERM can be trapped, so the default would let a stubborn wrapper
       // hang the extension host past the timeout.

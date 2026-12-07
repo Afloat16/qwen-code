@@ -241,5 +241,6 @@ describe('QwenDaemonProcess runtime selection', () => {
     await settle(daemon, child, '/workspace-a', 4101);
 
     expect(spawnMock.mock.calls.at(-1)?.[0]).toBe('/usr/bin/node');
+    expect(getCliNodeExecutableMock).toHaveBeenLastCalledWith('/workspace-a');
   });
 });
