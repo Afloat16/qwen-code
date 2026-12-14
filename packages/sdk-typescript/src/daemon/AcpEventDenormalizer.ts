@@ -139,7 +139,10 @@ export function denormalizeAcpNotification(
       id: nextSyntheticId++,
       v: 1,
       type,
-      data: withEnvelopeSessionId(data, params),
+      data:
+        type === 'approval_mode_changed'
+          ? withEnvelopeSessionId(data, params)
+          : data,
       _meta: isRecord(params['_meta']) ? params['_meta'] : undefined,
       originatorClientId:
         typeof params['originatorClientId'] === 'string'

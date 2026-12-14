@@ -23,13 +23,13 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: Afloat16/qwen-code
-          ref: 'ea5e3a3208ba153316c9b993f3fe2d0e1358185a'
+          ref: 'c1306ff5dcee7553b3fae5148f4aca0309f2b914'
           fetch-depth: 1
           persist-credentials: false
       - name: Verify immutable source
         run: |
-          test "$(git rev-parse HEAD)" = 'ea5e3a3208ba153316c9b993f3fe2d0e1358185a'
-          test "$(git rev-parse HEAD^{tree})" = '05c43aaeef9eb6e3ea9bdbcf9006f239281d1e69'
+          test "$(git rev-parse HEAD)" = 'c1306ff5dcee7553b3fae5148f4aca0309f2b914'
+          test "$(git rev-parse HEAD^{tree})" = '965f355566f9190a1ab451113e1053d24a3b48d3'
           git show --no-patch --format=fuller HEAD
       - name: Set up repository CI Node version
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
@@ -63,7 +63,7 @@ jobs:
       - name: Confirm exact source after validation
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         run: |
-          test "$(git rev-parse HEAD)" = 'ea5e3a3208ba153316c9b993f3fe2d0e1358185a'
-          test "$(git rev-parse HEAD^{tree})" = '05c43aaeef9eb6e3ea9bdbcf9006f239281d1e69'
+          test "$(git rev-parse HEAD)" = 'c1306ff5dcee7553b3fae5148f4aca0309f2b914'
+          test "$(git rev-parse HEAD^{tree})" = '965f355566f9190a1ab451113e1053d24a3b48d3'
           git diff --exit-code
           git diff --cached --exit-code
