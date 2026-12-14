@@ -2136,6 +2136,33 @@ pub(crate) fn cmd_scan_artifacts(
     io::stdin()
         .read_to_end(&mut stdin_bytes)
         .map_err(ArtifactScanError::Io)?;
+    let stop = AtomicBool::new(false);
+    cmd_scan_artifacts_with_io(
+        target,
+        threads,
+        max_line_bytes,
+        max_retained_bytes,
+        &stdin_bytes,
+        io::stdout(),
+        &stop,
+    )
+}
+
+pub(crate) fn cmd_scan_artifacts_with_io<W: Write + Send>(
+    target: &str,
+    threads: usize,
+    max_line_bytes: usize,
+    max_retained_bytes: usize,
+    stdin_bytes: &[u8],
+    sink: W,
+    stop: &AtomicBool,
+) -> Result<(), ArtifactScanError> {
+    if target != "-" {
+        return Err(ArtifactScanError::Usage(
+            "scan-artifacts requires '-' as target and reads NDJSON requests from stdin"
+                .to_string(),
+        ));
+    }
 
     let mut requests: Vec<ArtifactScanRequest> = Vec::new();
     for raw_line in stdin_bytes.split(|&b| b == b'\n') {
@@ -2147,7 +2174,10 @@ pub(crate) fn cmd_scan_artifacts(
         requests.push(req);
     }
 
-    let mut writer = BufWriter::with_capacity(64 * 1024, io::stdout());
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut writer = BufWriter::with_capacity(64 * 1024, sink);
     if let Err(e) = writer
         .write_all(b"{\"version\":1,\"type\":\"header\"}\n")
         .and_then(|()| writer.flush())
@@ -2171,8 +2201,6 @@ pub(crate) fn cmd_scan_artifacts(
         return Ok(());
     }
 
-    let stop = AtomicBool::new(false);
-
     if requests.len() == 1 {
         let req = &requests[0];
         let mut scratch = ArtifactScanScratch::new();
@@ -2181,10 +2209,13 @@ pub(crate) fn cmd_scan_artifacts(
             max_line_bytes,
             max_retained_bytes,
             threads,
-            &stop,
+            stop,
             None,
             &mut scratch,
         );
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Err(e) = write_artifact_result_line(&mut writer, &req.key, &outcome)
             .and_then(|()| writer.write_all(b"{\"type\":\"done\"}\n"))
             .and_then(|()| writer.flush())
@@ -2218,7 +2249,7 @@ pub(crate) fn cmd_scan_artifacts(
         for _ in 0..worker_count {
             let reqs_ref = &requests;
             let next_ref = &next_idx;
-            let stop_ref = &stop;
+            let stop_ref = stop;
             let budget_ref = &batch_budget;
             let deferred_ref = &deferred;
             let out_ref = &out_mutex;
@@ -2298,10 +2329,13 @@ pub(crate) fn cmd_scan_artifacts(
             max_line_bytes,
             max_retained_bytes,
             1,
-            &stop,
+            stop,
             None,
             &mut deferred_scratch,
         );
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Err(e) = write_artifact_result_line(&mut writer, &req.key, &outcome)
             .and_then(|()| writer.flush())
         {
@@ -2326,6 +2360,27 @@ pub(crate) fn cmd_scan_artifacts(
 
 #[cfg(test)]
 mod tests {
+    fn make_arena(
+        items: &[(&str, Option<&str>, ArtifactRecordRole, Option<&str>)],
+    ) -> ArtifactRecordArena {
+        let mut arena = ArtifactRecordArena::new();
+        for &(u, p, role, raw) in items {
+            let uuid = arena.push_str(u).unwrap();
+            let parent_uuid = match p {
+                Some(ps) => arena.push_str(ps).unwrap(),
+                None => ArenaStr::NONE,
+            };
+            arena.records.push(ArtifactLeanRecord {
+                uuid,
+                parent_uuid,
+                role,
+                retained_delta: 256,
+                raw_artifact: raw.map(|s| s.as_bytes().to_vec()),
+            });
+        }
+        arena
+    }
+
     use super::*;
     use crate::platform::find_lf_swar;
     use crate::json::{p_scan_str_strict, p_skip_val_strict};
@@ -2738,6 +2793,58 @@ mod tests {
             ParsedArtifactLine::Fallback
         ));
 
+        // Escaped twin of a known key alongside its plain form: the required keys are all
+        // present in plain form, so only the `key_has_esc` guard can reject this line.
+        // Without it the escaped twin misses `artifact_known_key_bit` (raw-byte lookup),
+        // lands in `extra_keys`, and the record is accepted with the plain `type` — while
+        // JS decodes both keys and applies last-wins, diverging on role and retained size.
+        let escaped_known_twin = format!(
+            "{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{sid}\",\"type\":\"user\",\"\\u0074ype\":\"assistant\"}}"
+        );
+        assert!(matches!(
+            parse_artifact_physical_line(
+                escaped_known_twin.as_bytes(),
+                sid,
+                sid_u16,
+                false,
+                &mut extra,
+                &mut arena
+            ),
+            ParsedArtifactLine::Fallback
+        ));
+
+        // Duplicate unknown key inside the <= 16 linear-scan window (no HashSet upgrade).
+        let dup_extra_linear = format!(
+            "{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{sid}\",\"type\":\"user\",\"x1\":1,\"x2\":2,\"x1\":3}}"
+        );
+        assert!(matches!(
+            parse_artifact_physical_line(
+                dup_extra_linear.as_bytes(),
+                sid,
+                sid_u16,
+                false,
+                &mut extra,
+                &mut arena
+            ),
+            ParsedArtifactLine::Fallback
+        ));
+
+        // Escaped unknown key: same fail-closed rule applies to non-known keys.
+        let escaped_extra_key = format!(
+            "{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{sid}\",\"type\":\"user\",\"\\u00781\":1}}"
+        );
+        assert!(matches!(
+            parse_artifact_physical_line(
+                escaped_extra_key.as_bytes(),
+                sid,
+                sid_u16,
+                false,
+                &mut extra,
+                &mut arena
+            ),
+            ParsedArtifactLine::Fallback
+        ));
+
         let truncated = format!(
             "{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{sid}\",\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"systemPayload\":{{\"executionId\":\"58"
         );
@@ -2805,24 +2912,6 @@ mod tests {
 
     #[test]
     fn artifact_finalize_handles_linear_dup_cycle_and_pre_root_collision() {
-        let make_arena = |items: &[(&str, Option<&str>, ArtifactRecordRole, Option<&str>)]| {
-            let mut arena = ArtifactRecordArena::new();
-            for &(u, p, role, raw) in items {
-                let uuid = arena.push_str(u).unwrap();
-                let parent_uuid = match p {
-                    Some(ps) => arena.push_str(ps).unwrap(),
-                    None => ArenaStr::NONE,
-                };
-                arena.records.push(ArtifactLeanRecord {
-                    uuid,
-                    parent_uuid,
-                    role,
-                    retained_delta: 256,
-                    raw_artifact: raw.map(|s| s.as_bytes().to_vec()),
-                });
-            }
-            arena
-        };
 
         // 1. Linear chain without artifacts.
         let linear = make_arena(&[
@@ -2926,6 +3015,98 @@ mod tests {
             finalize_artifact_records(collision, None),
             FileArtifactOutcome::Fallback
         ));
+    }
+
+    #[test]
+    fn artifact_finalize_duplicate_uuid_clean_chain_selects_nothing() {
+        // 5. Duplicate conversation UUID on a clean (acyclic) chain: JS first-occurrence
+        // semantics canonicalize `v` to its first record, so `u1` stays inactive and the
+        // artifact hanging off it must NOT be selected. Without the `!has_dup_conv_uuid`
+        // guard on the adjacency shortcut the walk drifts onto the later duplicate `v`,
+        // activates `u1`, and wrongly selects the artifact.
+        let dup_clean_chain = make_arena(&[
+            ("v", None, ArtifactRecordRole::ConversationNonSystem, None),
+            (
+                "u1",
+                Some("v"),
+                ArtifactRecordRole::ConversationNonSystem,
+                None,
+            ),
+            (
+                "art",
+                Some("u1"),
+                ArtifactRecordRole::Artifact,
+                Some("{\"dup\":true}"),
+            ),
+            (
+                "v",
+                Some("u1"),
+                ArtifactRecordRole::ConversationNonSystem,
+                None,
+            ),
+            (
+                "w",
+                Some("v"),
+                ArtifactRecordRole::ConversationNonSystem,
+                None,
+            ),
+        ]);
+        match finalize_artifact_records(dup_clean_chain, None) {
+            FileArtifactOutcome::Ok {
+                artifact_parent_uuid,
+                artifact_records,
+                ..
+            } => {
+                assert_eq!(artifact_parent_uuid.as_deref(), Some("w"));
+                assert!(
+                    artifact_records.is_empty(),
+                    "duplicate-UUID clean chain must not select artifacts off inactive u1"
+                );
+            }
+            _ => panic!("expected Ok with empty artifacts for duplicate-UUID clean chain"),
+        }
+    }
+
+    #[test]
+    fn artifact_finalize_duplicate_uuid_at_the_leaf_selects_nothing() {
+        // 6. The leaf itself is the duplicate: canonicalising walks only the first
+        // `v`, leaving `x` inactive, while taking leaf_idx walks v(dup) -> x ->
+        // v(first) and wrongly selects the artifact hanging off `x`.
+        let dup_leaf_chain = make_arena(&[
+            ("v", None, ArtifactRecordRole::ConversationNonSystem, None),
+            (
+                "x",
+                Some("v"),
+                ArtifactRecordRole::ConversationNonSystem,
+                None,
+            ),
+            (
+                "art",
+                Some("x"),
+                ArtifactRecordRole::Artifact,
+                Some("{\"dup_leaf\":true}"),
+            ),
+            (
+                "v",
+                Some("x"),
+                ArtifactRecordRole::ConversationNonSystem,
+                None,
+            ),
+        ]);
+        match finalize_artifact_records(dup_leaf_chain, None) {
+            FileArtifactOutcome::Ok {
+                artifact_parent_uuid,
+                artifact_records,
+                ..
+            } => {
+                assert_eq!(artifact_parent_uuid.as_deref(), Some("v"));
+                assert!(
+                    artifact_records.is_empty(),
+                    "duplicate leaf UUID must not select artifacts off inactive x"
+                );
+            }
+            _ => panic!("expected Ok with empty artifacts for duplicate leaf UUID"),
+        }
     }
 
     #[test]

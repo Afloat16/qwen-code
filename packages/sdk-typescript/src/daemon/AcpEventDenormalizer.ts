@@ -126,11 +126,20 @@ export function denormalizeAcpNotification(
         ? params['type']
         : params['kind'];
     if (typeof type !== 'string' || type.length === 0) return undefined;
+    let data: unknown = params['data'] ?? params;
+    if (
+      isRecord(params['data']) &&
+      typeof params['sessionId'] === 'string' &&
+      params['sessionId'].length > 0 &&
+      typeof params['data']['sessionId'] !== 'string'
+    ) {
+      data = { ...params['data'], sessionId: params['sessionId'] };
+    }
     return {
       id: nextSyntheticId++,
       v: 1,
       type,
-      data: withEnvelopeSessionId(params['data'] ?? params, params),
+      data: withEnvelopeSessionId(data, params),
       _meta: isRecord(params['_meta']) ? params['_meta'] : undefined,
       originatorClientId:
         typeof params['originatorClientId'] === 'string'
