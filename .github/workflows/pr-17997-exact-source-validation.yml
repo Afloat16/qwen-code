@@ -1,0 +1,69 @@
+name: PR 17997 exact-source main integration
+
+on:
+  push:
+    branches:
+      - 'validation/pr-17997-main-20261214'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out exact candidate source
+        id: checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: Afloat16/qwen-code
+          ref: 'ea5e3a3208ba153316c9b993f3fe2d0e1358185a'
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify immutable source
+        run: |
+          test "$(git rev-parse HEAD)" = 'ea5e3a3208ba153316c9b993f3fe2d0e1358185a'
+          test "$(git rev-parse HEAD^{tree})" = '05c43aaeef9eb6e3ea9bdbcf9006f239281d1e69'
+          git show --no-patch --format=fuller HEAD
+      - name: Set up repository CI Node version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '22.x'
+      - name: Install locked workspace dependencies
+        id: install
+        run: |
+          corepack enable
+          node --version
+          corepack pnpm --version
+          corepack pnpm install --frozen-lockfile --reporter=append-only
+      - name: Build all packages
+        id: build
+        run: npm run build
+      - name: Typecheck all packages
+        id: typecheck
+        run: npm run typecheck
+      - name: Bridge notification regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: packages/acp-bridge
+        run: npx --no-install vitest run src/bridgeClient.test.ts
+      - name: SDK notification and event regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: packages/sdk-typescript
+        run: npx --no-install vitest run test/unit/AcpEventDenormalizer.test.ts test/unit/AcpWsTransport.test.ts test/unit/AcpWsTransport.event-scope.test.ts test/unit/daemonEvents.test.ts
+      - name: CLI notification dispatch and transport regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: packages/cli
+        run: npx --no-install vitest run src/serve/acp-http/dispatch-session-scope.test.ts src/serve/acp-http/transport.test.ts
+      - name: Confirm exact source after validation
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        run: |
+          test "$(git rev-parse HEAD)" = 'ea5e3a3208ba153316c9b993f3fe2d0e1358185a'
+          test "$(git rev-parse HEAD^{tree})" = '05c43aaeef9eb6e3ea9bdbcf9006f239281d1e69'
+          git diff --exit-code
+          git diff --cached --exit-code
