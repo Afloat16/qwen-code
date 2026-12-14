@@ -17,19 +17,21 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - name: Check out exact candidate source
         id: checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: Afloat16/qwen-code
-          ref: 'c1306ff5dcee7553b3fae5148f4aca0309f2b914'
+          ref: '53325a02d87f5c91fbc18d9bb3ad1697285ef4e5'
           fetch-depth: 1
           persist-credentials: false
       - name: Verify immutable source
         run: |
-          test "$(git rev-parse HEAD)" = 'c1306ff5dcee7553b3fae5148f4aca0309f2b914'
-          test "$(git rev-parse HEAD^{tree})" = '965f355566f9190a1ab451113e1053d24a3b48d3'
+          test "$(git rev-parse HEAD)" = '53325a02d87f5c91fbc18d9bb3ad1697285ef4e5'
+          test "$(git rev-parse HEAD^{tree})" = '3386d5cf69ceae2a74b4c1bbe6c120ec45c32e61'
           git show --no-patch --format=fuller HEAD
       - name: Set up repository CI Node version
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
@@ -60,10 +62,35 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: packages/cli
         run: npx --no-install vitest run src/serve/acp-http/dispatch-session-scope.test.ts src/serve/acp-http/transport.test.ts
+      - name: Notification compatibility boundary checks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          node --experimental-strip-types --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { denormalizeAcpNotification } from './packages/sdk-typescript/src/daemon/AcpEventDenormalizer.ts';
+          const cases = [
+            ['Managed Agent payload identity', 'permission_resolved', 'recipient', { sessionId: 'origin' }, 'origin'],
+            ['Explicit approval recipient protocol', 'approval_mode_changed', 'recipient', { sessionId: 'origin', originSessionId: 'origin' }, 'recipient'],
+            ['Legacy approval without origin marker', 'approval_mode_changed', 'recipient', { sessionId: 'origin' }, 'origin'],
+            ['Approval with empty envelope', 'approval_mode_changed', '', { sessionId: 'origin', originSessionId: 'origin' }, 'origin'],
+            ['Approval with empty origin marker', 'approval_mode_changed', 'recipient', { sessionId: 'origin', originSessionId: '' }, 'origin'],
+            ['Main missing-payload identity fallback', 'model_switched', 'recipient', { modelId: 'model' }, 'recipient'],
+            ['Workspace broadcast remains unscoped', 'settings_changed', undefined, { key: 'modelName' }, undefined],
+          ];
+          for (const [name, kind, sessionId, data, expected] of cases) {
+            const original = structuredClone(data);
+            const event = denormalizeAcpNotification({jsonrpc: '2.0', method: '_qwen/notify', params: {kind, ...(sessionId === undefined ? {} : {sessionId}), data}});
+            assert.equal(event.data.sessionId, expected, name);
+            assert.deepEqual(data, original, name + ': source payload remains unchanged');
+            if ('originSessionId' in data) assert.equal(event.data.originSessionId, data.originSessionId, name);
+            console.log('PASS ' + name);
+          }
+          console.log('7 compatibility cases passed against exact candidate source');
+          NODE
       - name: Confirm exact source after validation
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         run: |
-          test "$(git rev-parse HEAD)" = 'c1306ff5dcee7553b3fae5148f4aca0309f2b914'
-          test "$(git rev-parse HEAD^{tree})" = '965f355566f9190a1ab451113e1053d24a3b48d3'
+          test "$(git rev-parse HEAD)" = '53325a02d87f5c91fbc18d9bb3ad1697285ef4e5'
+          test "$(git rev-parse HEAD^{tree})" = '3386d5cf69ceae2a74b4c1bbe6c120ec45c32e61'
           git diff --exit-code
           git diff --cached --exit-code
